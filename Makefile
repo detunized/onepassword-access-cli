@@ -10,7 +10,7 @@ ARGS ?= dump
 ACCOUNT ?=
 PROXY ?=
 
-SUBCOMMANDS := accounts dump
+SUBCOMMANDS := accounts dump convert
 
 # Everything typed after `run`. Make would otherwise try to build those words as targets, so they
 # get no-op rules below.
@@ -53,4 +53,5 @@ help:
 	@echo ""
 	@echo "make run accounts                     list the configured accounts"
 	@echo "make run my-account                   dump a named account"
+	@echo "make run my-account convert           print what the account converts to"
 	@echo "make run PROXY=http://localhost:8888  dump through a MITM debugging proxy"

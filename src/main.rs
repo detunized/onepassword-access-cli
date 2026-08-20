@@ -1,7 +1,8 @@
 //! Interactive client for driving `bitwarden-onepassword` against a real 1Password account.
 //!
 //! It exists so the SDK crate can be exercised end to end without a Bitwarden server: log in with
-//! real credentials, download the vaults, and print the decrypted native model.
+//! real credentials, download the vaults, and print either the decrypted native model (`dump`) or
+//! the Bitwarden ciphers they convert to (`convert`).
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
@@ -10,11 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use bitwarden_exporters::{CipherType, Field, ImportingCipher, Login};
+use bitwarden_importers::ParsedImport;
 use bitwarden_importers::onepassword_access::model::{Item, Vault};
 use bitwarden_importers::onepassword_access::wire::{VaultItemOverview, VaultItemSectionField};
 use bitwarden_importers::onepassword_access::{
     Client, Credentials, SignInAddress, SignInDomain, TotpResult, TwoFactorUi, generate_device_uuid,
 };
+use bitwarden_importers::onepassword_convert::convert;
 use clap::{Parser, Subcommand};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
@@ -49,6 +53,8 @@ enum Command {
     Accounts,
     /// Download and print every vault and item in the native 1Password model.
     Dump,
+    /// Download, convert to Bitwarden ciphers, and print the result.
+    Convert,
 }
 
 /// The config file: a set of named accounts plus which one to use when none is given.
@@ -196,6 +202,7 @@ async fn main() -> Result<()> {
     match command {
         Command::Accounts => unreachable!("handled above"),
         Command::Dump => dump(name, account, proxy).await,
+        Command::Convert => convert_account(name, account, proxy).await,
     }
 }
 
@@ -301,14 +308,21 @@ fn generate_totp_at(secret: &str, unix_time: u64) -> Result<String> {
 }
 
 async fn dump(name: String, account: Account, proxy: Option<String>) -> Result<()> {
+    print_vaults(&download(name, account, proxy).await?);
+    Ok(())
+}
+
+async fn convert_account(name: String, account: Account, proxy: Option<String>) -> Result<()> {
+    print_import(&convert(download(name, account, proxy).await?));
+    Ok(())
+}
+
+async fn download(name: String, account: Account, proxy: Option<String>) -> Result<Vec<Vault>> {
     let (client, credentials, ui) = prepare(name, account, proxy)?;
-    let vaults = client
+    client
         .download_all_vaults(&credentials, &ui)
         .await
-        .context("failed to download vaults")?;
-
-    print_vaults(&vaults);
-    Ok(())
+        .context("failed to download vaults")
 }
 
 const BOLD: &str = "1";
@@ -490,6 +504,201 @@ fn print_sections(item: &Item, color: bool) {
                 }
             }
         }
+    }
+}
+
+/// Prints what the converter produced: every folder with the ciphers assigned to it, then any
+/// cipher that belongs to no folder. Secret values are shown in full, like [`print_vaults`].
+fn print_import(parsed: &ParsedImport) {
+    let color = io::stdout().is_terminal();
+    println!(
+        "{}",
+        paint(
+            &format!(
+                "{} {} · {} {}",
+                parsed.folders.len(),
+                plural(parsed.folders.len(), "folder"),
+                parsed.ciphers.len(),
+                plural(parsed.ciphers.len(), "cipher")
+            ),
+            DIM,
+            color,
+        )
+    );
+
+    let mut by_folder: Vec<Vec<usize>> = vec![Vec::new(); parsed.folders.len()];
+    let mut assigned = vec![false; parsed.ciphers.len()];
+    for (cipher, folder) in &parsed.folder_relationships {
+        if let Some(bucket) = by_folder.get_mut(*folder) {
+            bucket.push(*cipher);
+            if let Some(flag) = assigned.get_mut(*cipher) {
+                *flag = true;
+            }
+        }
+    }
+
+    for (folder, ciphers) in parsed.folders.iter().zip(&by_folder) {
+        print_folder(folder, ciphers, parsed, color);
+    }
+
+    let loose: Vec<usize> = assigned
+        .iter()
+        .enumerate()
+        .filter_map(|(index, assigned)| (!assigned).then_some(index))
+        .collect();
+    if !loose.is_empty() {
+        print_folder("(no folder)", &loose, parsed, color);
+    }
+}
+
+fn print_folder(name: &str, ciphers: &[usize], parsed: &ParsedImport, color: bool) {
+    let rule = "─".repeat(72);
+
+    println!();
+    println!("{}", paint(&rule, DIM, color));
+    println!(
+        "{}   {}",
+        paint(name, BOLD, color),
+        paint(
+            &format!("{} {}", ciphers.len(), plural(ciphers.len(), "cipher")),
+            DIM,
+            color
+        ),
+    );
+    println!("{}", paint(&rule, DIM, color));
+
+    for index in ciphers {
+        if let Some(cipher) = parsed.ciphers.get(*index) {
+            print_cipher(cipher, color);
+        }
+    }
+}
+
+fn print_cipher(cipher: &ImportingCipher, color: bool) {
+    println!();
+    println!(
+        "  {} {}   {}",
+        paint("●", CYAN, color),
+        paint(&cipher.name, BOLD, color),
+        paint(&format!("[{}]", cipher.r#type), CYAN, color),
+    );
+
+    if cipher.favorite {
+        prop("favorite", "yes", color);
+    }
+    if cipher.reprompt != 0 {
+        prop("reprompt", &cipher.reprompt.to_string(), color);
+    }
+
+    print_cipher_type(&cipher.r#type, color);
+
+    if let Some(note) = &cipher.notes {
+        prop("note", &note.replace('\n', " "), color);
+    }
+
+    print_custom_fields(&cipher.fields, color);
+}
+
+fn print_cipher_type(cipher_type: &CipherType, color: bool) {
+    match cipher_type {
+        CipherType::Login(login) => print_login(login, color),
+        CipherType::Card(card) => {
+            opt_prop("name", card.cardholder_name.as_deref(), color);
+            opt_prop("brand", card.brand.as_deref(), color);
+            opt_prop("number", card.number.as_deref(), color);
+            opt_prop("code", card.code.as_deref(), color);
+            let expiry = [card.exp_month.as_deref(), card.exp_year.as_deref()]
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/");
+            opt_prop("expires", Some(expiry.as_str()), color);
+        }
+        CipherType::Identity(identity) => {
+            for (label, value) in [
+                ("title", &identity.title),
+                ("first", &identity.first_name),
+                ("middle", &identity.middle_name),
+                ("last", &identity.last_name),
+                ("address1", &identity.address1),
+                ("address2", &identity.address2),
+                ("address3", &identity.address3),
+                ("city", &identity.city),
+                ("state", &identity.state),
+                ("zip", &identity.postal_code),
+                ("country", &identity.country),
+                ("company", &identity.company),
+                ("email", &identity.email),
+                ("phone", &identity.phone),
+                ("ssn", &identity.ssn),
+                ("username", &identity.username),
+                ("passport", &identity.passport_number),
+                ("license", &identity.license_number),
+            ] {
+                opt_prop(label, value.as_deref(), color);
+            }
+        }
+        CipherType::SshKey(key) => {
+            opt_prop("fingerprint", Some(&key.fingerprint), color);
+            opt_prop("pubkey", Some(&key.public_key), color);
+            if !key.private_key.is_empty() {
+                println!("    {}", paint("private key", DIM, color));
+                println!("{}", key.private_key);
+            }
+        }
+        CipherType::SecureNote(_)
+        | CipherType::BankAccount
+        | CipherType::Passport
+        | CipherType::DriversLicense => {}
+    }
+}
+
+fn print_login(login: &Login, color: bool) {
+    opt_prop("username", login.username.as_deref(), color);
+    opt_prop("password", login.password.as_deref(), color);
+    for uri in &login.login_uris {
+        opt_prop("uri", uri.uri.as_deref(), color);
+    }
+    opt_prop("totp", login.totp.as_deref(), color);
+    if let Some(credentials) = &login.fido2_credentials
+        && !credentials.is_empty()
+    {
+        prop("passkeys", &credentials.len().to_string(), color);
+    }
+}
+
+fn print_custom_fields(fields: &[Field], color: bool) {
+    if fields.is_empty() {
+        return;
+    }
+
+    println!("    {}", paint("Custom fields", YELLOW, color));
+
+    let width = fields
+        .iter()
+        .map(|f| f.name.as_deref().unwrap_or("").chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(4, 28);
+
+    for field in fields {
+        let label = field
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("—");
+        // Field types are Bitwarden's: 0 text, 1 hidden, 2 boolean, 3 linked.
+        let kind = match field.r#type {
+            0 => String::new(),
+            1 => paint("  (hidden)", DIM, color),
+            other => paint(&format!("  (type {other})"), DIM, color),
+        };
+        println!(
+            "      {} {}{kind}",
+            paint(&format!("{label:<width$}"), DIM, color),
+            field.value.as_deref().unwrap_or(""),
+        );
     }
 }
 

@@ -2612,6 +2612,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitwarden-exporters",
  "bitwarden-importers",
  "clap",
  "data-encoding",
