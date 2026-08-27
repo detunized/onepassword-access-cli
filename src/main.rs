@@ -380,7 +380,7 @@ fn print_item(item: &Item, color: bool) {
             BOLD,
             color
         ),
-        paint(&format!("[{}]", item.category), CYAN, color),
+        paint(&format!("[{:?}]", item.category), CYAN, color),
     );
 
     prop("id", &item.id, color);
